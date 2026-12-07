@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime state (local runs)
+.runtime/
+*.db
+*.db-wal
+*.db-shm
+
+# Generated demo state (MinIO version ids are runtime-generated)
+demo/seed-state.json
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

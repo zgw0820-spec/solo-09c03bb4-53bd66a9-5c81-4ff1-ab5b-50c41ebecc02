@@ -1,0 +1,123 @@
+# 单键录像恢复演示栈：
+#   minio        版本控制对象存储（S3 兼容），9000 API / 9001 控制台
+#   minio-init   一次性建桶并开启版本控制（mc）
+#   api          FastAPI 服务（点播代理 / 上传登记 / 下架回执 / 恢复校验）
+#   seed         一次性播种“已下架的录像样例”，写出 demo/seed-state.json
+#
+# 启动：docker compose up -d --build
+# 演示：./scripts/demo.sh all
+# 自测：./scripts/selftest.sh
+name: video-recovery
+
+services:
+  minio:
+    image: minio/minio:RELEASE.2025-10-15T17-29-55Z
+    container_name: vr-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  minio-init:
+    # 与 minio 同镜像（内含 mc），避免额外拉取 mc 镜像
+    image: minio/minio:RELEASE.2025-10-15T17-29-55Z
+    container_name: vr-minio-init
+    depends_on:
+      minio:
+        condition: service_started
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-videos}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for i in $$(seq 1 30); do
+          if mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}" \
+             && mc mb --ignore-existing "local/$${MINIO_BUCKET}" \
+             && mc version enable "local/$${MINIO_BUCKET}" \
+             && mc version info "local/$${MINIO_BUCKET}"; then
+            echo "[minio-init] 桶 $${MINIO_BUCKET} 已创建且版本控制已开启"
+            exit 0
+          fi
+          echo "[minio-init] 等待 MinIO 就绪，重试 $$i/30 ..."
+          sleep 2
+        done
+        echo "[minio-init] 初始化失败" >&2
+        exit 1
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: video-recovery-api:latest
+    container_name: vr-api
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET:-videos}
+      DATABASE_PATH: /data/state.db
+      STORAGE_READY_ATTEMPTS: "60"
+      STORAGE_READY_INTERVAL: "1"
+      PUBLIC_API_BASE: ${PUBLIC_API_BASE:-http://localhost:8000}
+    ports:
+      - "${API_PORT:-8000}:8000"
+    volumes:
+      - api-data:/data
+      - ./demo:/app/demo
+    depends_on:
+      minio:
+        condition: service_started
+      # minio-init 仅作显式建桶/开版本控制的可见任务；API 启动时
+      # ensure_bucket() 也会幂等完成同样的事，因此不硬等 init 退出。
+      minio-init:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=5); sys.exit(0 if r.status==200 else 1)"
+      interval: 5s
+      timeout: 8s
+      retries: 24
+      start_period: 15s
+
+  seed:
+    image: video-recovery-api:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: vr-seed
+    command: ["python", "-m", "app.seed_demo"]
+    environment:
+      SEED_API_BASE: http://api:8000
+      PUBLIC_API_BASE: ${PUBLIC_API_BASE:-http://localhost:8000}
+      SEED_KEY: ${SEED_KEY:-videos/robotics-lecture.mp4}
+      DEMO_STATE_PATH: /app/demo/seed-state.json
+    volumes:
+      - ./demo:/app/demo
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  minio-data:
+  api-data:
